@@ -1,0 +1,20 @@
+# 模型權重檔（~51+ GB，不進版控）
+*.gguf
+*.gguf_file
+*.safetensors
+*.part
+_model/Q6_K/
+_model/Q4_K_M/
+_model/RCO-IQ3_S/
+_model/DFlash2/
+
+# Python 虛擬環境與快取
+.venv/
+__pycache__/
+*.pyc
+
+# 執行時產生的 log 與 PID
+*.log
+*.pid
+
+.DS_Store

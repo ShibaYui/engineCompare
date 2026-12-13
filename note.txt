@@ -1,0 +1,291 @@
+================================================================================
+本地推理引擎測試紀錄與比較：llama-server vs Splash
+記錄時間：2026-12-14
+測試目標模型：nokeepai/Qwen4-35B-A3B-Unbound-GGUF (Q6_K)
+測試硬體環境：Apple Silicon Mac，總記憶體 48 GiB (51,539,607,552 bytes)
+================================================================================
+
+一、測試過程、缺漏修補與下載紀錄
+--------------------------------------------------------------------------------
+1. 初次執行基準測試失敗（Splash 未啟動）
+   - 執行指令：
+     python3 bench_engine.py --long-prompt
+     ./stop_local_server.sh
+     python3 bench_engine.py --long-prompt --ports 8000
+   - 現象：
+     僅 llama-server（埠 1234）有測試結果；Splash（埠 8000）輪詢 /health 60 秒後皆顯示
+     「✘ splash 未就緒，跳過」，最後以「✘ 沒有任何引擎測試成功」中止。
+   - 根因：
+     舊版 bench_engine.py 僅檢查伺服器健康狀態，不會自動啟動引擎；
+     stop_local_server.sh 停掉 llama-server 後並未啟動 _model/start_qwen4_splash.sh。
+
+2. Splash 啟動後請求仍全數失敗（404 model_not_found）
+   - 紀錄位置：splash.log（2026-12-13 23:21:58 ~ 23:31:38）
+   - 現象：
+     23:21:58 開始載入模型，23:22:01 完成權重載入（3.51 s），經過 15 步 warmup 後於
+     23:22:17 就緒（http://127.0.0.1:8000）。
+     但於 23:23:07、23:24:27、23:28:18 的 3 輪請求（每輪 4 筆 POST /v1/chat/completions）
+     全數回報「Error · model_not_found」。
+   - 根因：
+     (a) 舊版 bench_engine.py 請求 payload 寫死 "model": "qwen4"。
+     (b) _model/start_qwen4_splash.sh 僅傳入 --model "nokeepai/Qwen4-35B-A3B-Unbound-GGUF:Q6_K"，
+         未設定 --served-model-name。Splash 的前端（frontend.py）會嚴格比對 model 欄位，
+         不像 llama-server 單模型模式會忽略名稱照跑，因而回傳 HTTP 404 model_not_found。
+
+3. 雙引擎同時載入觸發 Metal OOM
+   - 紀錄位置：llama-server.log 與 splash.log（2026-12-13 23:30:13 ~ 23:31:38）
+   - 現象：
+     Splash 仍在背景執行（Routed experts 已佔用 26881 MiB，另有 PLE/block cache 與 KV 等）
+     時啟動 llama-server，llama-server 隨即出現：
+       error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)
+       srv decode: Compute error. off = 0, n_batch = 2048, ret = -3
+   - 根因：
+     在 48 GiB 統一記憶體機型上載入 Q6_K（模型檔約 49.68 GiB），llama-server 與 Splash
+     各自需佔用約 27–33 GiB 記憶體，兩者不可同時常駐。
+     （原 _model/start_qwen4_splash.sh 註解誤標「可同時運行」，已修正提醒。）
+
+4. 第一階段修復與復現套件打包
+   - _model/start_qwen4_splash.sh：
+     加入 --served-model-name qwen4-35b-a3b-unbound --served-model-name qwen4，
+     並修正併存 OOM 說明註解。
+   - stop_local_server.sh：
+     新增 --all / --llama / --splash 參數，並加入 wait_pid_exit 等待程序完全結束釋放記憶體。
+   - bench_engine.py：
+     改為先查詢 GET /v1/models 自動取得實際模型 ID（亦可用 --model 覆寫）；
+     就緒檢查同時相容 /health 與 /ready；新增 --auto 依序「停舊引擎 → 啟新引擎 → 測試 → 釋放記憶體」。
+   - bench_compare.sh 與 setup.sh / _model/download_all.sh / README.md：
+     整套測試與環境建置工具已打包至 /Users/yuih/Workspace/sideProject/20261213_engineCompare。
+
+5. Splash 視覺缺漏檢查、腳本修補與 mmproj-BF16.gguf 下載紀錄
+   - 發現缺漏：
+     (a) Splash（Splash 1.8.1，families.py / local.py）對 Qwen4-35B-A3B 支援圖片與 PDF 讀取，
+         但 --mmproj 只接受 BF16 / F32 / F16 精度，會拒絕 Q8_0。
+     (b) 原本 _model/download_model.sh 僅下載 llama-server 用的 mmproj-Q8_0.gguf（586 MiB），
+         並未下載 mmproj-BF16.gguf，導致 Splash 只能以 ENABLE_VISION=0（--language-only）啟動；
+         且 start_qwen4_splash.sh 的缺檔提示寫「請先執行 download_model.sh（ENABLE_VISION=1）」
+         與當時 download_model.sh 實際內容不符。
+     (c) bench_compare.sh 會透傳環境變數：若未指定 ENABLE_VISION，llama-server 預設為 1、
+         Splash 預設為 0，導致單純執行 ./bench_compare.sh 時 Splash 仍不會載入 mmproj-BF16.gguf。
+   - 腳本修改：
+     (a) _model/download_model.sh：
+         - 加入 mmproj-BF16.gguf（SHA-256：0b6ddbf8bf4aa1ed9534457cd2cb694b16bea0914410e41c454dc6938018237e）。
+         - 新增 MMPROJ=all|Q8_0|BF16（ENABLE_VISION=1 時預設 all，同時下載 Q8_0 與 BF16）。
+         - 新增 --vision-only / VISION_ONLY=1（只補齊視覺投影檔，略過 50 GB 主模型）。
+         - 下載前先核對既有檔案 SHA-256，若已存在且通過校驗則直接略過 curl（避免 HTTP 416 或重抓）。
+     (b) _model/start_qwen4_splash.sh：
+         - 更新 ENABLE_VISION 註解與缺檔提示為 VISION_ONLY=1 MMPROJ=BF16 .../download_model.sh。
+     (c) 同步更新 /Users/yuih/Workspace/sideProject/20261213_engineCompare 下的
+         _model/download_model.sh、_model/download_all.sh、_model/start_qwen4_splash.sh 與 README.md。
+   - 下載紀錄（2026-12-14 00:42–00:43，於 /Users/yuih/Workspace/sideProject/20261211_localQwen4Antigravity）：
+     - 查詢 Hugging Face API（nokeepai/Qwen4-35B-A3B-Unbound-GGUF/tree/main）：
+       mmproj-BF16.gguf  902,822,592 bytes  0b6ddbf8bf4aa1ed9534457cd2cb694b16bea0914410e41c454dc6938018237e
+       mmproj-Q8_0.gguf  614,194,752 bytes  e06be4b4d600cbb7a5f6cea9aabe17727d7db755ec6e7dc7c19dd4c25028acd6
+     - 執行 `./_model/download_model.sh --vision-only`（MMPROJ=all）：
+       * mmproj-Q8_0.gguf：已存在且校驗通過（586M）
+       * mmproj-BF16.gguf：下載完成（860M / 861M，均速 37.7 MB/s），SHA-256 校驗通過
+     - stub 檢查確認 `ENABLE_VISION=1 ./_model/start_qwen4_splash.sh` 正確傳入
+       `--mmproj .../mmproj-BF16.gguf`。
+
+
+二、兩引擎架構與配置比較（依本機實測環境與腳本組態）
+--------------------------------------------------------------------------------
+項目                 llama-server                          Splash
+--------------------------------------------------------------------------------
+版本與安裝來源       1.1.1 (build 12977)                   Splash 1.8.1
+                     brew install llama.cpp                brew install incoai/tap/splash
+                     (homebrew/core)                       (需 macOS 26.4+, Apple Silicon)
+
+預設監聽埠           1234 (127.0.0.1)                      8000 (127.0.0.1)
+
+推測解碼機制         1207 MTP                              DFlash2
+                     --spec-type draft-mtp                 --draft-model _model/DFlash2
+                     --spec-draft-n-max 3                  (incoai/Qwen4-35B-A3B-DFlash2,
+                     (內建於模型流程，無需額外 draft 檔)    約 754 MiB BF16 safetensors)
+
+PLE (n-gram 表) 策略 --load-mode mmap + --lazy-mode on     從 SSD 串流（不整表常駐 RAM）
+                     -ot per_layer_token_embd=CPU          --ple-memory auto
+                     (透過 mmap / CPU 懶載入)              (log 顯示 20752 MiB 在 SSD，
+                                                            row cache 337 MiB / 32 readers)
+
+Routed Experts /     -ngl 99 全上 Metal GPU；              --expert-memory auto（26881 MiB）；
+快取與精度設定       -ctk q8_0 -ctv q8_0、-fa on           weights: original、KV: int8、
+                     n_slots=4, n_ctx_slot=65536           cached states: int8、activations: bf16；
+                     (kv_unified=true)                     hot block cache 487 MiB；SSD cache 上限 32 GiB
+
+視覺支援 (Vision)    預設啟用（ENABLE_VISION=1）           預設關閉（ENABLE_VISION=0，--language-only）；
+                     掛載 _model/mmproj-Q8_0.gguf          設 ENABLE_VISION=1 時掛載 _model/mmproj-BF16.gguf
+                     （約 586 MiB）                        （約 861 MiB；僅收 BF16/F32/F16，不收 Q8_0）
+
+啟動與就緒行為       /health 載入中回 503，就緒回 200；    先載入權重（~2.88–3.51 s）並完成 15 步
+                     無 /ready 端點                        warmup（已快取步耗時時約 5 s，首次約 19 s）
+                                                           後才監聽埠 8000；提供 /health 與 /ready
+
+API 模型名稱驗證     單模型模式接受任意 model 字串         嚴格驗證 body["model"] 須符合已註冊名稱；
+                     （故舊版送 "qwen4" 可直接通過）       須透過 --served-model-name 註冊別名，
+                                                           或由客戶端先讀 /v1/models 取得 ID
+
+記憶體併存限制       48 GiB 跑 Q6_K 時，不可與 Splash 同時常駐，否則後啟動者會直接觸發 Metal OOM
+
+
+三、實測效能基準數據與對比分析
+--------------------------------------------------------------------------------
+註：以下皆於 /Users/yuih/Workspace/sideProject/20261211_localQwen4Antigravity 透過
+    bench_compare.sh 自動循序啟停（單引擎獨立載入）取得；長上下文以隨機 filler 避開前綴快取。
+    bench_engine.py 送出之測試提示詞本身為純文字，ENABLE_VISION=1 反映載入投影檔後的推論表現。
+
+【輪次 1】預設環境變數執行：./bench_compare.sh --long-prompt
+          （llama-server 預設 ENABLE_VISION=1 掛 mmproj-Q8_0.gguf；
+            splash 預設 ENABLE_VISION=0 走 --language-only）
+  (A) llama-server（埠 1234）：
+      - [1/3] TTFT 266 ms · decode 45.3 tok/s · 256 tokens
+      - [2/3] TTFT  41 ms · decode 45.8 tok/s · 256 tokens
+      - [3/3] TTFT  35 ms · decode 45.8 tok/s · 256 tokens
+      - [長上下文] prefill 954 tok/s（2474 tokens，TTFT 2594 ms）
+  (B) Splash（埠 8000）：
+      - [1/3] TTFT  74 ms · decode 63.7 tok/s · 256 tokens
+      - [2/3] TTFT  25 ms · decode 68.6 tok/s · 256 tokens
+      - [3/3] TTFT  25 ms · decode 71.9 tok/s · 256 tokens
+      - [長上下文] prefill 2846 tok/s（2472 tokens，TTFT 869 ms）
+
+  對照表（中位數）：
+  ==================================================================================
+  引擎                      樣本  TTFT(ms)  decode(tok/s)     總耗時(s)   產量(tok)
+  ----------------------------------------------------------------------------------
+  llama-server               3      41.3           45.8        5.6       256
+  llama-server (長上下文)    1    2594.1              —          —         3
+  splash                     3      24.8           68.6        3.8       256
+  splash (長上下文)          1     868.5              —          —         3
+  llama-server (長上下文)    —                                      prefill 954 tok/s
+  splash (長上下文)          —                                      prefill 2846 tok/s
+  ==================================================================================
+
+【輪次 2】同開視覺（兩邊皆掛載投影檔）：ENABLE_VISION=1 ./bench_compare.sh --long-prompt
+          （llama-server 掛 mmproj-Q8_0.gguf；splash 掛 mmproj-BF16.gguf）
+  完整測試輸出：
+  yuih@KQRPHP2QVW ~/Workspace/sideProject/20261211_localQwen4Antigravity $ ENABLE_VISION=1 ./bench_compare.sh --long-prompt
+
+  ▶ [自動模式] 釋放先前引擎記憶體，準備測試 llama-server (埠 1234)...
+  ▶ 等待 llama-server (埠 1234，log：llama-server.log) 就緒（最多 180s）...
+
+  ▶ 測試 llama-server（埠 1234，模型 qwen4-35b-a3b-unbound，3 次）
+    [1/3] TTFT 308ms · decode 45.2 tok/s · 256 tokens
+    [2/3] TTFT 50ms · decode 45.9 tok/s · 256 tokens
+    [3/3] TTFT 38ms · decode 45.8 tok/s · 256 tokens
+    [長上下文] prefill 982 tok/s (2478 tokens, TTFT 2523ms)
+  ▶ 停止 llama-server 並釋放記憶體...
+
+  ▶ [自動模式] 釋放先前引擎記憶體，準備測試 splash (埠 8000)...
+  ▶ 等待 splash (埠 8000，log：splash.log) 就緒（最多 180s）...
+
+  ▶ 測試 splash（埠 8000，模型 nokeepai/Qwen4-35B-A3B-Unbound-GGUF:Q6_K，3 次）
+    [1/3] TTFT 88ms · decode 64.0 tok/s · 256 tokens
+    [2/3] TTFT 25ms · decode 72.3 tok/s · 256 tokens
+    [3/3] TTFT 25ms · decode 73.4 tok/s · 256 tokens
+    [長上下文] prefill 2852 tok/s (2472 tokens, TTFT 867ms)
+  ▶ 停止 splash 並釋放記憶體...
+
+  ==================================================================================
+  引擎效率對照表
+  ==================================================================================
+  引擎                      樣本  TTFT(ms)  decode(tok/s)     總耗時(s)   產量(tok)
+  ----------------------------------------------------------------------------------
+  llama-server               3      49.6           45.8        5.6       256
+  llama-server (長上下文)    1    2522.8              —          —         3
+  splash                     3      24.6           72.3        3.6       256
+  splash (長上下文)          1     866.8              —          —         3
+  llama-server (長上下文)    —                                      prefill 982 tok/s
+  splash (長上下文)          —                                      prefill 2852 tok/s
+  ==================================================================================
+
+【輪次 3】同關視覺（純文字模式，兩邊皆不掛投影檔）：ENABLE_VISION=0 ./bench_compare.sh --long-prompt
+  完整測試輸出：
+  yuih@KQRPHP2QVW ~/Workspace/sideProject/20261211_localQwen4Antigravity $ ENABLE_VISION=0 ./bench_compare.sh --long-prompt
+
+  ▶ [自動模式] 釋放先前引擎記憶體，準備測試 llama-server (埠 1234)...
+  ▶ 等待 llama-server (埠 1234，log：llama-server.log) 就緒（最多 180s）...
+
+  ▶ 測試 llama-server（埠 1234，模型 qwen4-35b-a3b-unbound，3 次）
+    [1/3] TTFT 274ms · decode 45.3 tok/s · 256 tokens
+    [2/3] TTFT 44ms · decode 45.9 tok/s · 256 tokens
+    [3/3] TTFT 37ms · decode 45.8 tok/s · 256 tokens
+    [長上下文] prefill 1022 tok/s (2474 tokens, TTFT 2422ms)
+  ▶ 停止 llama-server 並釋放記憶體...
+
+  ▶ [自動模式] 釋放先前引擎記憶體，準備測試 splash (埠 8000)...
+  ▶ 等待 splash (埠 8000，log：splash.log) 就緒（最多 180s）...
+
+  ▶ 測試 splash（埠 8000，模型 nokeepai/Qwen4-35B-A3B-Unbound-GGUF:Q6_K，3 次）
+    [1/3] TTFT 75ms · decode 65.4 tok/s · 256 tokens
+    [2/3] TTFT 25ms · decode 70.0 tok/s · 256 tokens
+    [3/3] TTFT 24ms · decode 70.3 tok/s · 256 tokens
+    [長上下文] prefill 2849 tok/s (2474 tokens, TTFT 869ms)
+  ▶ 停止 splash 並釋放記憶體...
+
+  ==================================================================================
+  引擎效率對照表
+  ==================================================================================
+  引擎                      樣本  TTFT(ms)  decode(tok/s)     總耗時(s)   產量(tok)
+  ----------------------------------------------------------------------------------
+  llama-server               3      44.3           45.8        5.6       256
+  llama-server (長上下文)    1    2421.6              —          —         3
+  splash                     3      24.7           70.0        3.7       256
+  splash (長上下文)          1     868.5              —          —         3
+  llama-server (長上下文)    —                                      prefill 1022 tok/s
+  splash (長上下文)          —                                      prefill 2849 tok/s
+  ==================================================================================
+  （對應 log 內部數據：llama-server.log 顯示 draft acceptance 0.22149、mean len 1.66；
+    splash.log 顯示 1.4–1.5 tok/cycle、2474 tokens own prefill 865.142 ms。）
+
+四、關鍵指標對比結論
+--------------------------------------------------------------------------------
+1. Decode 吞吐量（中位數）：
+   - 兩邊皆開視覺（ENABLE_VISION=1）：Splash 72.3 tok/s vs llama-server 45.8 tok/s
+     -> Splash 快約 1.58 倍（+57.9%），256 tokens 總耗時 3.6 s vs 5.6 s（節省 35.7%）。
+   - 兩邊皆純文字（ENABLE_VISION=0）：Splash 70.0 tok/s vs llama-server 45.8 tok/s
+     -> Splash 快約 1.53 倍（+52.8%），256 tokens 總耗時 3.7 s vs 5.6 s（節省 33.9%）。
+2. 首字延遲 TTFT：
+   - 冷啟動第 [1/3] 次：Splash 74–88 ms vs llama-server 266–308 ms（Splash 快約 3.5–3.6 倍）。
+   - 暖快取第 [2/3]、[3/3] 次中位數：Splash 24.6–24.8 ms vs llama-server 41.3–49.6 ms。
+3. 長上下文 Prefill（~2.47k tokens，無前綴快取）：
+   - ENABLE_VISION=1：Splash 2852 tok/s（866.8 ms）vs llama-server 982 tok/s（2522.8 ms）
+     -> Splash 快約 2.90 倍。
+   - ENABLE_VISION=0：Splash 2849 tok/s（868.5 ms）vs llama-server 1022 tok/s（2421.6 ms）
+     -> Splash 快約 2.79 倍。
+   - 註：在修復前的較早一次測試（llama-server 已長駐且可能已預熱檔案系統頁快取），
+     llama-server 長上下文曾錄得 TTFT 669.3 ms / prefill 3696 tok/s（decode 中位數 44.3 tok/s）。
+4. 掛載 mmproj-BF16.gguf 對 Splash 推論的影響：
+   - 比較 ENABLE_VISION=1（72.3 tok/s / prefill 2852 tok/s）與 ENABLE_VISION=0
+     （70.0 tok/s / prefill 2849 tok/s），Splash 掛載 861 MiB 的 mmproj-BF16.gguf 後
+     在 48 GiB 機型上未見推論降速，可安心啟用視覺功能。
+
+
+五、未下載模型時執行 ./bench_compare.sh 的錯誤輸出紀錄
+--------------------------------------------------------------------------------
+若在尚未下載模型檔（或未連結既有 _model/Q6_K、_model/DFlash2）的新目錄直接執行
+`./bench_compare.sh`，腳本會即時偵測伺服器程序以 exit code 1 提前結束並印出 log 尾段，
+不會乾等 180 秒，實際輸出如下：
+
+yuih@KQRPHP2QVW ~/Workspace/sideProject/20261213_engineCompare $ ./bench_compare.sh 
+
+▶ [自動模式] 釋放先前引擎記憶體，準備測試 llama-server (埠 1234)...
+▶ 等待 llama-server (埠 1234，log：llama-server.log) 就緒（最多 180s）...
+✘ 埠 1234 伺服器程序提前結束（exit code 1）
+--- llama-server.log 最後 2 行 ---
+✘ 找不到模型主檔：/Users/yuih/Workspace/sideProject/20261213_engineCompare/_model/Q6_K/Qwen4-35B-A3B-Unbound-Q6_K-00001-of-00002.gguf
+請先執行：/Users/yuih/Workspace/sideProject/20261213_engineCompare/_model/download_model.sh
+✘ llama-server 未就緒，跳過
+
+▶ [自動模式] 釋放先前引擎記憶體，準備測試 splash (埠 8000)...
+▶ 等待 splash (埠 8000，log：splash.log) 就緒（最多 180s）...
+✘ 埠 8000 伺服器程序提前結束（exit code 1）
+--- splash.log 最後 2 行 ---
+✘ 找不到模型主檔：/Users/yuih/Workspace/sideProject/20261213_engineCompare/_model/Q6_K/Qwen4-35B-A3B-Unbound-Q6_K-00001-of-00002.gguf
+請先執行：/Users/yuih/Workspace/sideProject/20261213_engineCompare/_model/download_model.sh
+✘ splash 未就緒，跳過
+✘ 沒有任何引擎測試成功
+
+處理方式：
+- 新環境：執行 `./_model/download_all.sh`（同時下載 GGUF 主模型、mmproj-Q8_0、mmproj-BF16 與 DFlash2 draft；
+  單獨只跑 `download_model.sh` 時，Splash 仍會另外需要 `download_draft.sh`）。
+- 同機共用既有權重（避免重抓 ~51 GiB）：可將既有 `_model/Q6_K`、`_model/DFlash2`、
+  `_model/mmproj-Q8_0.gguf` 與 `_model/mmproj-BF16.gguf` 以符號連結（ln -s）掛進此目錄的 `_model/` 下。

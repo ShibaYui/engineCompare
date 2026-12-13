@@ -32,7 +32,7 @@ QUANT=Q4_K_M ./bench_compare.sh --long-prompt       # 改測較省記憶體的 Q
 
 ## 支援平台與下載
 
-從 `<repo-url>`（`git clone` 或下載壓縮包）取得整個專案目錄，本套件全為 Bash 與 Python 3 標準函式庫腳本，下載即可用，不需編譯。
+從 [GitHub repo](https://github.com/ShibaYui/engineCompare) 取得整個專案目錄（`git clone git@github.com:ShibaYui/engineCompare.git` 或下載壓縮包），本套件全為 Bash 與 Python 3 標準函式庫腳本，下載即可用，不需編譯。
 
 | 平台 | 檔名 |
 |------|------|
@@ -125,9 +125,9 @@ QUANT=Q4_K_M ./_model/download_all.sh && QUANT=Q4_K_M ./bench_compare.sh --long-
 
 ## 授權
 
-- 專案腳本授權：`<專案腳本授權（repo 尚無 LICENSE 檔）>`。
+- 專案腳本與文件：MIT License，版權所有 2026 Yu1，全文見 [LICENSE](LICENSE)。
 - 模型權重歸屬：測試下載之 `Qwen4-35B-A3B-Unbound by nokeep`（https://nokeep.ai）採用 Apache License 2.0，轉散佈或提供服務時須保留歸屬聲明，全文見 [_model/NOTICE](_model/NOTICE)。
 
 ## 回報問題
 
-請透過 `<issue-tracker 或負責人聯絡管道>` 回報。回報時請附上：`sw_vers -productVersion` 與硬體記憶體容量、`llama-server --version` 與 `splash --version` 的輸出、執行的完整指令，以及 `llama-server.log` / `splash.log` 最後 30 行錯誤訊息。
+到 [GitHub Issues](https://github.com/ShibaYui/engineCompare/issues) 回報。回報時請附上：`sw_vers -productVersion` 與硬體記憶體容量、`llama-server --version` 與 `splash --version` 的輸出、執行的完整指令，以及 `llama-server.log` / `splash.log` 最後 30 行錯誤訊息。
